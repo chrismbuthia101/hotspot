@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# hotspot - Production Bash Wi-Fi hotspot utility.
+# Main CLI: start/stop/restart/status/diagnose/clients/logs/help.
+#
+# Shell design notes:
+#   - hostapd, dnsmasq, and the monitor daemonize themselves; `hotspot start`
+#     configures and returns, leaving them running. `hotspot stop` tears down.
+#   - We do NOT register an EXIT trap on `start`; doing so would tear the
+#     already-backgrounded services down the moment the foreground process exits.
+
+set -Eeuo pipefail
+
+# Globals supplied by the sourced modules (declared there). Silence shellcheck
+# about variables that are assigned inside the sourced libraries.
+# shellcheck disable=SC2154
+
+HOTSPOT_NO_MONITOR=0
+HOTSPOT_CONFIG_PATH=""
+HOTSPOT_UPLINK_OVERRIDE=""
+HOTSPOT_IFACE_OVERRIDE=""
+COMMAND=""
+
+# ---------------------------------------------------------------------------
+# Library loading
+# ---------------------------------------------------------------------------
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# shellcheck source=lib/colors.sh
+source "${SCRIPT_DIR}/lib/colors.sh"
+# shellcheck source=lib/utils.sh
+source "${SCRIPT_DIR}/lib/utils.sh"
+
+hotspot_resolve_root
+
+# Source all modules in dependency order.
+for _mod in requirements detect interfaces network hostapd dnsmasq firewall clients monitor cleanup diagnostics; do
+    hotspot_source_lib "${_mod}.sh"
+done
+
+# ---------------------------------------------------------------------------
+# Usage / help
+# ---------------------------------------------------------------------------
+
+usage() {
+    cat <<EOF
+${COLOR_BOLD}hotspot${COLOR_RESET} - Wi-Fi hotspot utility
+
+${COLOR_BOLD}Usage:${COLOR_RESET}
+  hotspot [global options] <command> [command options]
+
+${COLOR_BOLD}Commands:${COLOR_RESET}
+  start        Detect topology, configure, and start the AP
+  stop         Graceful shutdown and restore previous network state
+  restart      stop then start
+  status       Show running state, clients, uplink, and logs summary
+  diagnose     Full capability/hardware report
+  clients      List connected DHCP/Wi-Fi clients
+  logs         Tail/filter application logs
+  help         Show this help
+
+${COLOR_BOLD}Global options:${COLOR_RESET}
+  --config PATH    Use an alternate config file
+  --debug          Enable DEBUG logging
+  --trace          Enable TRACE logging
+  --dry-run        Print the plan and exit without making changes
+  --no-monitor     Do not fork the background monitor daemon
+  --iface IFACE    Override the AP interface
+  --uplink IFACE   Override the uplink (internet) interface
+  -h, --help       Show this help
+
+${COLOR_BOLD}Examples:${COLOR_RESET}
+  sudo hotspot start
+  sudo hotspot start --uplink eth0 --iface wlan1
+  sudo hotspot diagnose
+  sudo hotspot clients
+  sudo hotspot stop
+EOF
+}
+
+cmd_help() {
+    usage
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --config)
+                [[ $# -ge 2 ]] || hotspot_die "${HOTSPOT_EXIT_ERROR}" "--config requires a PATH"
+                HOTSPOT_CONFIG_PATH="$2"
+                shift 2
+                ;;
+            --debug)
+                HOTSPOT_DEBUG=1
+                shift
+                ;;
+            --trace)
+                HOTSPOT_TRACE=1
+                shift
+                ;;
+            --dry-run)
+                HOTSPOT_DRY_RUN=1
+                shift
+                ;;
+            --no-monitor)
+                HOTSPOT_NO_MONITOR=1
+                shift
+                ;;
+            --iface)
+                [[ $# -ge 2 ]] || hotspot_die "${HOTSPOT_EXIT_ERROR}" "--iface requires an IFACE"
+                HOTSPOT_IFACE_OVERRIDE="$2"
+                shift 2
+                ;;
+            --uplink)
+                [[ $# -ge 2 ]] || hotspot_die "${HOTSPOT_EXIT_ERROR}" "--uplink requires an IFACE"
+                HOTSPOT_UPLINK_OVERRIDE="$2"
+                shift 2
+                ;;
+            -h|--help)
+                COMMAND="help"
+                shift
+                ;;
+            --version|-v)
+                printf 'hotspot 1.0.0\n'
+                exit 0
+                ;;
+            -*)
+                hotspot_die "${HOTSPOT_EXIT_ERROR}" "Unknown option: $1" "" "Run 'hotspot help'."
+                ;;
+            *)
+                if [[ -z "${COMMAND}" ]]; then
+                    COMMAND="$1"
+                else
+                    hotspot_die "${HOTSPOT_EXIT_ERROR}" "Unexpected argument: $1" "" "Run 'hotspot help'."
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    [[ -n "${COMMAND}" ]] || COMMAND="help"
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+cmd_start() {
+    require_root "start"
+
+    log_info "hotspot" "Starting hotspot (dry-run=${HOTSPOT_DRY_RUN})"
+
+    check_requirements
+    load_config "${HOTSPOT_CONFIG_PATH}"
+    detect_all_interfaces
+
+    if hotspot_is_running; then
+        hotspot_die "${HOTSPOT_EXIT_STATE}" \
+            "Hotspot is already running." \
+            "A previous instance is active." \
+            "Run 'hotspot stop' first, or 'hotspot restart'."
+    fi
+
+    select_hotspot_roles "${HOTSPOT_UPLINK_OVERRIDE}" "${HOTSPOT_IFACE_OVERRIDE}"
+    configure_ap_capabilities
+    validate_credentials "${HOTSPOT_SSID}" "${HOTSPOT_PASSWORD}"
+
+    if [[ "${HOTSPOT_DRY_RUN}" -eq 1 ]]; then
+        print_header "Dry-run plan"
+        print_kv "Scenario" "${HOTSPOT_SCENARIO}: ${HOTSPOT_SCENARIO_DESC}"
+        print_kv "Uplink" "${HOTSPOT_UPLINK_IFACE}"
+        print_kv "AP interface" "${HOTSPOT_AP_IFACE}"
+        print_kv "HW mode" "${HOTSPOT_AP_HW_MODE}"
+        print_kv "Channel" "${HOTSPOT_AP_CHANNEL}"
+        print_kv "SSID" "${HOTSPOT_SSID}"
+        print_kv "AP IP" "${HOTSPOT_AP_IP}/${HOTSPOT_AP_PREFIX}"
+        log_info "hotspot" "[dry-run] No changes made."
+        return 0
+    fi
+
+    network_prepare
+    hostapd_start
+    dnsmasq_start
+    firewall_apply
+
+    if [[ "${HOTSPOT_NO_MONITOR}" -eq 0 ]]; then
+        monitor_start
+    fi
+
+    log_info "hotspot" "Hotspot is up"
+    print_header "Hotspot active"
+    print_kv "SSID" "${HOTSPOT_SSID}"
+    print_kv "Password" "${HOTSPOT_PASSWORD}"
+    print_kv "AP IP" "${HOTSPOT_AP_IP}/${HOTSPOT_AP_PREFIX}"
+    print_kv "Uplink" "${HOTSPOT_UPLINK_IFACE}"
+    print_kv "AP interface" "${HOTSPOT_AP_IFACE}"
+    print_kv "Scenario" "${HOTSPOT_SCENARIO}: ${HOTSPOT_SCENARIO_DESC}"
+    [[ "${HOTSPOT_NO_MONITOR}" -eq 1 ]] || print_kv "Monitor" "running ($(cat "${HOTSPOT_RUNTIME}/monitor.pid" 2>/dev/null || echo unknown))"
+    printf '\n'
+}
+
+cmd_stop() {
+    require_root "stop"
+
+    if ! hotspot_is_running; then
+        hotspot_die "${HOTSPOT_EXIT_STATE}" \
+            "Hotspot is not running." \
+            "No active instance found." \
+            "Nothing to stop."
+    fi
+
+    log_info "hotspot" "Stopping hotspot"
+    cleanup_stop
+    printf '%bHotspot stopped.%b\n' "${COLOR_SUCCESS}" "${COLOR_RESET}"
+}
+
+cmd_restart() {
+    if hotspot_is_running; then
+        cmd_stop
+    fi
+    cmd_start
+}
+
+cmd_status() {
+    if ! hotspot_is_running; then
+        printf '%bHotspot is not running.%b\n' "${COLOR_WARN}" "${COLOR_RESET}"
+        exit 0
+    fi
+
+    # Populate globals (incl. config vars) for the per-module status printers.
+    load_config "${HOTSPOT_CONFIG_PATH}"
+    detect_all_interfaces
+    HOTSPOT_AP_IFACE="$(state_get "AP_IFACE" "${HOTSPOT_AP_IFACE:-}")"
+    HOTSPOT_UPLINK_IFACE="$(state_get "UPLINK_IFACE" "${HOTSPOT_UPLINK_IFACE:-}")"
+
+    printf '%b=== Hotspot Status ===%b\n\n' "${COLOR_HEADER}" "${COLOR_RESET}"
+    network_status
+    hostapd_status
+    dnsmasq_status
+    firewall_status
+    monitor_status
+    clients_status
+    printf '\n'
+}
+
+cmd_diagnose() {
+    check_requirements
+    load_config "${HOTSPOT_CONFIG_PATH}"
+    detect_all_interfaces
+    diagnostics_run "${HOTSPOT_DRY_RUN}"
+}
+
+cmd_clients() {
+    if ! hotspot_is_running; then
+        printf '%bHotspot is not running.%b\n' "${COLOR_WARN}" "${COLOR_RESET}"
+        exit 0
+    fi
+    load_config "${HOTSPOT_CONFIG_PATH}"
+    HOTSPOT_AP_IFACE="$(state_get "AP_IFACE" "${HOTSPOT_AP_IFACE:-}")"
+    clients_list
+}
+
+cmd_logs() {
+    local log_file="${HOTSPOT_LOGS}/hotspot.log"
+    if [[ ! -f "${log_file}" ]]; then
+        printf '%bNo log file found: %s%b\n' "${COLOR_WARN}" "${log_file}" "${COLOR_RESET}"
+        exit 0
+    fi
+    if command_exists tail; then
+        tail -n 50 -f "${log_file}"
+    else
+        cat "${log_file}"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+main() {
+    parse_args "$@"
+
+    case "${COMMAND}" in
+        start)   cmd_start ;;
+        stop)    cmd_stop ;;
+        restart) cmd_restart ;;
+        status)  cmd_status ;;
+        diagnose) cmd_diagnose ;;
+        clients) cmd_clients ;;
+        logs)    cmd_logs ;;
+        help)    cmd_help ;;
+        *)
+            hotspot_die "${HOTSPOT_EXIT_ERROR}" "Unknown command: ${COMMAND}" "" "Run 'hotspot help'."
+            ;;
+    esac
+}
+
+main "$@"

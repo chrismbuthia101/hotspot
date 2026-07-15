@@ -1,0 +1,17 @@
+2026-07-15 12:58:33.982 [ERROR] [hotspot] Unknown option: --bogus
+2026-07-15 12:58:34.019 [ERROR] [hotspot] Unknown command: frobnicate
+2026-07-15 12:58:42.179 [DEBUG] [requirements] Distro: Kali GNU/Linux Rolling, kernel: 7.0.12+kali-amd64
+2026-07-15 12:58:42.292 [DEBUG] [requirements] Package manager: apt
+2026-07-15 12:58:42.404 [WARN] [requirements] No functional firewall backend detected
+2026-07-15 12:58:42.417 [WARN] [requirements] No firewall backend available; NAT may not work
+2026-07-15 12:58:42.442 [INFO] [requirements] All required dependencies satisfied
+2026-07-15 12:58:44.909 [INFO] [detect] Discovered 15 interfaces (1 wireless)
+2026-07-15 12:59:17.397 [DEBUG] [requirements] Distro: Kali GNU/Linux Rolling, kernel: 7.0.12+kali-amd64
+2026-07-15 12:59:17.408 [DEBUG] [requirements] Package manager: apt
+2026-07-15 12:59:17.437 [WARN] [requirements] No functional firewall backend detected
+2026-07-15 12:59:17.445 [WARN] [requirements] No firewall backend available; NAT may not work
+2026-07-15 12:59:17.454 [INFO] [requirements] All required dependencies satisfied
+2026-07-15 12:59:19.921 [INFO] [detect] Discovered 15 interfaces (1 wireless)
+2026-07-15 12:59:20.349 [WARN] [interfaces] Runtime AP probe failed on phy0
+2026-07-15 12:59:20.364 [ERROR] [hotspot] Concurrent STA+AP not supported and no second wireless adapter available.
+2026-07-15 12:59:20.372 [ERROR] [hotspot] Reason: Uplink 'wlan0' (phy0) cannot run STA and AP simultaneously.

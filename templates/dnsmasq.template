@@ -1,0 +1,26 @@
+# dnsmasq configuration template
+# Placeholders replaced by lib/dnsmasq.sh at runtime
+
+interface=@@INTERFACE@@
+bind-interfaces
+except-interface=lo
+
+dhcp-range=@@DHCP_RANGE_START@@,@@DHCP_RANGE_END@@,@@DHCP_LEASE_TIME@@
+dhcp-option=option:router,@@AP_IP@@
+dhcp-option=option:dns-server,@@AP_IP@@
+
+@@DNS_SERVERS_BLOCK@@
+
+dhcp-leasefile=@@LEASE_FILE@@
+pid-file=@@PID_FILE@@
+log-facility=@@LOG_FILE@@
+log-dhcp
+log-queries
+
+no-hosts
+expand-hosts
+domain=hotspot.local
+
+@@IPV6_BLOCK@@
+
+@@EXTRA_OPTIONS@@
