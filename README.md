@@ -59,6 +59,22 @@ sudo hotspot --config /path/custom.conf start
 **Global options:** `--config PATH`, `--debug`, `--trace`, `--dry-run`,
 `--no-monitor`, `--iface IFACE`, `--uplink IFACE`.
 
+## Configuration
+
+Edit `/usr/local/lib/hotspot/configs/defaults.conf` to set SSID, password,
+country, DHCP range, DNS, etc. Your edits are **preserved across reinstalls**
+(`install.sh` only writes defaults when no config exists, and keeps a
+`defaults.conf.example` reference).
+
+For config that also survives `uninstall.sh`, keep a copy outside the install
+tree and pass it explicitly:
+
+```bash
+cp /usr/local/lib/hotspot/configs/defaults.conf ~/hotspot.conf
+# edit ~/hotspot.conf, then:
+hotspot --config ~/hotspot.conf start
+```
+
 ## Scenarios
 
 1. **Concurrent STA+AP** — one adapter shares its own radio as a virtual AP

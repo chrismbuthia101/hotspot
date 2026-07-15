@@ -1,0 +1,19 @@
+# Build/install artifacts
+*.log
+
+# Runtime state and logs
+runtime/
+logs/
+*.pid
+*.env
+
+# Local overrides
+configs/defaults.conf
+configs/*.local
+
+# Editor / OS noise
+*.swp
+*.swo
+.DS_Store
+.idea/
+.vscode/

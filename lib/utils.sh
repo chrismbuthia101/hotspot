@@ -4,7 +4,7 @@
 
 # shellcheck disable=SC2034
 # Globals set by hotspot_resolve_root and load_config
-HOTSPOT_ROOT=""
+HOTSPOT_ROOT="${HOTSPOT_ROOT:-}"
 HOTSPOT_LIB=""
 HOTSPOT_CONFIGS=""
 HOTSPOT_TEMPLATES=""
@@ -46,24 +46,22 @@ fi
 # Supports development tree and /usr/local/lib/hotspot install layout.
 hotspot_resolve_root() {
     local script_path=""
-    if [[ -n "${HOTSPOT_ROOT:-}" ]] && [[ -d "${HOTSPOT_ROOT}" ]]; then
-        return 0
-    fi
+    if [[ -z "${HOTSPOT_ROOT:-}" ]] || [[ ! -d "${HOTSPOT_ROOT}" ]]; then
+        if [[ -n "${BASH_SOURCE[1]:-}" ]]; then
+            script_path="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[1]}")")" && pwd)"
+            if [[ -f "${script_path}/hotspot" ]] || [[ -d "${script_path}/lib" ]]; then
+                HOTSPOT_ROOT="${script_path}"
+            fi
+        fi
 
-    if [[ -n "${BASH_SOURCE[1]:-}" ]]; then
-        script_path="$(cd "$(dirname "${BASH_SOURCE[1]}")" && pwd)"
-        if [[ -f "${script_path}/hotspot" ]] || [[ -d "${script_path}/lib" ]]; then
+        if [[ -z "${HOTSPOT_ROOT}" ]] && [[ -d "/usr/local/lib/hotspot" ]]; then
+            HOTSPOT_ROOT="/usr/local/lib/hotspot"
+        fi
+
+        if [[ -z "${HOTSPOT_ROOT}" ]]; then
+            script_path="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
             HOTSPOT_ROOT="${script_path}"
         fi
-    fi
-
-    if [[ -z "${HOTSPOT_ROOT}" ]] && [[ -d "/usr/local/lib/hotspot" ]]; then
-        HOTSPOT_ROOT="/usr/local/lib/hotspot"
-    fi
-
-    if [[ -z "${HOTSPOT_ROOT}" ]]; then
-        script_path="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-        HOTSPOT_ROOT="${script_path}"
     fi
 
     HOTSPOT_LIB="${HOTSPOT_ROOT}/lib"
@@ -125,8 +123,15 @@ _hotspot_log() {
         TRACE) color="${COLOR_DIM}" ;;
     esac
 
-    printf '%s [%s] [%s] %s\n' \
-        "${timestamp}" "${level}" "${module}" "${message}" >> "${log_file}"
+    # Best-effort file write. Test writability FIRST: if the log file (or its
+    # directory) is not writable, skip the redirect entirely. A failed ">>"
+    # redirection makes bash emit its own "Permission denied" diagnostic that
+    # cannot be suppressed by redirecting the command's stderr, and it would
+    # mask the real message printed on stderr below.
+    if [[ -w "${log_file}" ]] || { [[ ! -e "${log_file}" ]] && [[ -w "$(dirname "${log_file}")" ]]; }; then
+        printf '%s [%s] [%s] %s\n' \
+            "${timestamp}" "${level}" "${module}" "${message}" >> "${log_file}" 2>/dev/null || true
+    fi
 
     if [[ -t 2 ]] || [[ "${HOTSPOT_DEBUG}" -eq 1 ]] || [[ "${level}" == "ERROR" ]] || [[ "${level}" == "WARN" ]]; then
         if (( level_num >= HOTSPOT_LOG_INFO )); then

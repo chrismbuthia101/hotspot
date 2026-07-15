@@ -41,12 +41,19 @@ network_nm_unmanage() {
 
     network_nm_snapshot "${iface}"
 
-    if ! nmcli device set "${iface}" managed no 2>/dev/null; then
-        log_warn "network" "Could not set ${iface} unmanaged in NetworkManager"
-        return 1
-    fi
+    # A freshly created virtual interface may not be registered with
+    # NetworkManager yet, so retry briefly. Unmanaging is best-effort: a
+    # failure must not abort the caller (the script runs under set -e).
+    local i=0
+    for i in 1 2 3 4 5; do
+        if nmcli device set "${iface}" managed no 2>/dev/null; then
+            log_info "network" "Set ${iface} unmanaged in NetworkManager"
+            return 0
+        fi
+        sleep 0.5
+    done
 
-    log_info "network" "Set ${iface} unmanaged in NetworkManager"
+    log_warn "network" "Could not set ${iface} unmanaged in NetworkManager (proceeding anyway)"
     return 0
 }
 
@@ -123,7 +130,12 @@ network_assign_ap_ip() {
             "Stop conflicting services or choose a different IP range."
     fi
 
-    ip link set "${iface}" up
+    # NOTE: do not hard-fail here if the driver refuses to bring the
+    # interface up yet (e.g. Intel iwlwifi returns EBUSY while the virtual
+    # AP interface is still in managed mode). hostapd sets the interface to
+    # AP mode and brings it up itself during startup, so we only attempt
+    # this best-effort and never let it abort the script under set -e.
+    ip link set "${iface}" up 2>/dev/null || true
     state_set "AP_IP" "${ip}"
     state_set "AP_PREFIX" "${prefix}"
     log_info "network" "Assigned ${ip}/${prefix} to ${iface}"
@@ -187,9 +199,9 @@ network_prepare() {
         create_virtual_ap_iface "${HOTSPOT_AP_PHY}" "${HOTSPOT_UPLINK_IFACE}"
     fi
 
-    # Release AP interface from NM/wpa
-    network_nm_unmanage "${HOTSPOT_AP_IFACE}"
-    network_wpa_release "${HOTSPOT_AP_IFACE}"
+    # Release AP interface from NM/wpa (best-effort; must not abort startup)
+    network_nm_unmanage "${HOTSPOT_AP_IFACE}" || true
+    network_wpa_release "${HOTSPOT_AP_IFACE}" || true
 
     # Assign IP and enable forwarding
     network_assign_ap_ip "${HOTSPOT_AP_IFACE}"

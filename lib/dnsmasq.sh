@@ -116,10 +116,11 @@ dnsmasq_start() {
         return 0
     fi
 
+    # NOTE: pid-file and log-facility are already defined in the generated
+    # config (templates/dnsmasq.template). Passing -x/-l here too would create
+    # duplicate options and make dnsmasq reject the configuration.
     dnsmasq --keep-in-foreground \
         -C "${HOTSPOT_DNSMASQ_CONF}" \
-        -x "${HOTSPOT_DNSMASQ_PID_FILE}" \
-        -l "${HOTSPOT_DNSMASQ_LOG}" \
         >/dev/null 2>&1 &
 
     sleep 1

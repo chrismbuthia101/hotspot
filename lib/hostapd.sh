@@ -189,6 +189,10 @@ hostapd_start() {
     # Bring AP interface up
     ip link set "${HOTSPOT_AP_IFACE}" up 2>/dev/null || true
 
+    # hostapd's ctrl_interface socket needs its directory to exist; hostapd
+    # does not create it and fails to start if it is missing.
+    mkdir -p /var/run/hostapd 2>/dev/null || true
+
     if [[ "${HOTSPOT_DRY_RUN}" -eq 1 ]]; then
         log_info "hostapd" "[dry-run] Would start hostapd with ${HOTSPOT_HOSTAPD_CONF}"
         return 0
@@ -196,7 +200,7 @@ hostapd_start() {
 
     hostapd -B -P "${HOTSPOT_HOSTAPD_PID_FILE}" \
         -f "${HOTSPOT_HOSTAPD_LOG}" \
-        "${HOTSPOT_HOSTAPD_CONF}" 2>/dev/null
+        "${HOTSPOT_HOSTAPD_CONF}" 2>/dev/null || true
 
     sleep 1
 

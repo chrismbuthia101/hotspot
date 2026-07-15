@@ -9,6 +9,8 @@ set -Eeuo pipefail
 INSTALL_PREFIX="${INSTALL_PREFIX:-/usr/local}"
 LIB_DIR="${INSTALL_PREFIX}/lib/hotspot"
 BIN_FILE="${INSTALL_PREFIX}/bin/hotspot"
+# Secondary symlink created in /usr/bin for sudo secure_path reachability.
+BIN_FILE_USR="/usr/bin/hotspot"
 
 log() { printf '%b[uninstall]%b %s\n' "${COLOR_CYAN:-}" "${COLOR_RESET:-}" "$1"; }
 err() { printf '%b[uninstall]%b %s\n' "${COLOR_RED:-}" "${COLOR_RESET:-}" "$1" >&2; }
@@ -28,6 +30,11 @@ main() {
     if [[ -f "${BIN_FILE}" ]]; then
         log "Removing ${BIN_FILE}"
         rm -f "${BIN_FILE}"
+    fi
+
+    if [[ -L "${BIN_FILE_USR}" ]]; then
+        log "Removing ${BIN_FILE_USR}"
+        rm -f "${BIN_FILE_USR}"
     fi
 
     if [[ -d "${LIB_DIR}" ]]; then

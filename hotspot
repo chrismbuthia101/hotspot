@@ -24,12 +24,27 @@ COMMAND=""
 # Library loading
 # ---------------------------------------------------------------------------
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve install root before sourcing libs so this works in the dev tree
+# (lib/ is a sibling of hotspot) AND the installed layout (/usr/local/lib/hotspot).
+# We use the script's REAL path (readlink -f, follows symlinks) and only accept a
+# directory that is a genuine install root (lib/ + configs/defaults.conf), so a
+# stray /usr/local/bin/lib symlink cannot mislead resolution.
+# shellcheck disable=SC2155
+_HOTSPOT_REAL="$(readlink -f "${BASH_SOURCE[0]}")"
+_HOTSPOT_DIR="$(cd "$(dirname "${_HOTSPOT_REAL}")" && pwd)"
+
+if [[ -z "${HOTSPOT_ROOT:-}" ]]; then
+    if [[ -f "${_HOTSPOT_DIR}/lib/colors.sh" && -f "${_HOTSPOT_DIR}/configs/defaults.conf" ]]; then
+        HOTSPOT_ROOT="${_HOTSPOT_DIR}"
+    elif [[ -d /usr/local/lib/hotspot/lib && -f /usr/local/lib/hotspot/configs/defaults.conf ]]; then
+        HOTSPOT_ROOT="/usr/local/lib/hotspot"
+    fi
+fi
 
 # shellcheck source=lib/colors.sh
-source "${SCRIPT_DIR}/lib/colors.sh"
+source "${HOTSPOT_ROOT}/lib/colors.sh"
 # shellcheck source=lib/utils.sh
-source "${SCRIPT_DIR}/lib/utils.sh"
+source "${HOTSPOT_ROOT}/lib/utils.sh"
 
 hotspot_resolve_root
 

@@ -74,22 +74,22 @@ detect_firewall_backend() {
     HOTSPOT_HAS_IPTABLES=0
     HOTSPOT_FIREWALL_BACKEND=""
 
-    if command_exists nft; then
-        if nft list ruleset >/dev/null 2>&1; then
-            HOTSPOT_HAS_NFTABLES=1
-            HOTSPOT_FIREWALL_BACKEND="nftables"
-            log_debug "requirements" "Firewall backend: nftables"
-            return 0
-        fi
+    # We only need to confirm the userspace tool is present and runnable.
+    # Listing/reading the live ruleset (nft list ruleset / iptables -L)
+    # requires CAP_NET_ADMIN, which is not available during a non-privileged
+    # invocation, so it would produce a false "no backend" and skip NAT.
+    if command_exists nft && nft --version >/dev/null 2>&1; then
+        HOTSPOT_HAS_NFTABLES=1
+        HOTSPOT_FIREWALL_BACKEND="nftables"
+        log_debug "requirements" "Firewall backend: nftables"
+        return 0
     fi
 
-    if command_exists iptables; then
-        if iptables -L -n >/dev/null 2>&1; then
-            HOTSPOT_HAS_IPTABLES=1
-            HOTSPOT_FIREWALL_BACKEND="iptables"
-            log_debug "requirements" "Firewall backend: iptables"
-            return 0
-        fi
+    if command_exists iptables && iptables --version >/dev/null 2>&1; then
+        HOTSPOT_HAS_IPTABLES=1
+        HOTSPOT_FIREWALL_BACKEND="iptables"
+        log_debug "requirements" "Firewall backend: iptables"
+        return 0
     fi
 
     log_warn "requirements" "No functional firewall backend detected"

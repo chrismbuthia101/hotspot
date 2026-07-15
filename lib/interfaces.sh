@@ -516,8 +516,11 @@ create_virtual_ap_iface() {
 
     virtual_iface="${base_iface}-ap0"
 
-    # Remove if already exists
+    # Remove if already exists, then give the driver a moment to fully tear
+    # the old interface down before recreating (iwlwifi can otherwise return
+    # EBUSY on the subsequent bring-up).
     iw dev "${virtual_iface}" del 2>/dev/null || true
+    sleep 1
 
     if ! iw phy "phy${phy}" interface add "${virtual_iface}" type __ap 2>/dev/null; then
         hotspot_die "${HOTSPOT_EXIT_NO_INTERFACE}" \
@@ -544,6 +547,21 @@ remove_virtual_ap_iface() {
 }
 
 # Configure AP capabilities after role selection.
+# Check whether a given channel is permitted for AP (master) mode on the
+# radio, i.e. not flagged NO-IR / disabled by the active regulatory domain.
+# Returns 0 if allowed, 1 if restricted. If the frequency list can't be read
+# (e.g. parse miss), we do NOT block startup on that uncertainty.
+channel_ap_allowed() {
+    local channel="$1"
+    local line=""
+    line="$(iw list 2>/dev/null | grep -E "^[[:space:]]*\*[[:space:]]+[0-9]+ MHz \[${channel}\]" | head -1)"
+    [[ -z "${line}" ]] && return 0
+    if echo "${line}" | grep -qiE "NO-IR|disabled"; then
+        return 1
+    fi
+    return 0
+}
+
 configure_ap_capabilities() {
     local phy="${HOTSPOT_AP_PHY}"
 
@@ -554,6 +572,37 @@ configure_ap_capabilities() {
 
     phy_detect_capabilities "${phy}"
     select_ap_channel "${phy}" "auto"
+
+    # Concurrent STA+AP: the AP shares the uplink's PHY, and most drivers
+    # (notably Intel iwlwifi) require the AP to operate on the SAME channel as
+    # the existing STA. Lock the AP to the uplink's current channel so hostapd
+    # doesn't fail or leave clients unable to associate.
+    if [[ "${HOTSPOT_AP_IS_VIRTUAL}" -eq 1 ]] && [[ -n "${HOTSPOT_UPLINK_IFACE}" ]]; then
+        local sta_ch="${HOTSPOT_IFACE_CHANNEL[${HOTSPOT_UPLINK_IFACE}]:-}"
+        if [[ -n "${sta_ch}" ]] && [[ "${sta_ch}" != "0" ]]; then
+            HOTSPOT_AP_CHANNEL="${sta_ch}"
+            if [[ "${sta_ch}" -le 14 ]]; then
+                HOTSPOT_AP_HW_MODE="g"
+                HOTSPOT_AP_FREQ="$(( sta_ch * 5 + 2407 ))"
+            else
+                HOTSPOT_AP_HW_MODE="a"
+                HOTSPOT_AP_FREQ="$(( sta_ch * 5 + 5000 ))"
+            fi
+            log_info "interfaces" "Concurrent mode: locked AP to STA channel ${sta_ch} (shared PHY)"
+        fi
+    fi
+
+    # The AP channel must be permitted for AP mode. In concurrent STA+AP the
+    # AP shares the STA's channel, so if that channel is NO-IR (typically
+    # forced by the upstream Wi-Fi AP's regulatory domain on the shared radio)
+    # the hotspot cannot start on it.
+    if ! channel_ap_allowed "${HOTSPOT_AP_CHANNEL}"; then
+        hotspot_die "${HOTSPOT_EXIT_NO_INTERFACE}" \
+            "Selected AP channel ${HOTSPOT_AP_CHANNEL} (${HOTSPOT_AP_FREQ} MHz) is not permitted for AP mode (NO-IR / disabled) in the current regulatory domain." \
+            "The connected Wi-Fi uplink forces this restriction on the shared radio, and concurrent STA+AP requires the AP to use the same channel." \
+            "Connect your Wi-Fi to a 2.4 GHz network (channels 1/6/11 are always allowed for AP), or to a 5 GHz network whose regulatory domain permits AP on that channel, then run 'sudo hotspot start' again. You can try: sudo iw reg set ${HOTSPOT_COUNTRY}"
+    fi
+
     build_ht_capab "${phy}"
 
     log_info "interfaces" "AP config: hw_mode=${HOTSPOT_AP_HW_MODE} channel=${HOTSPOT_AP_CHANNEL} HT=${HOTSPOT_AP_SUPPORTS_HT} VHT=${HOTSPOT_AP_SUPPORTS_VHT} HE=${HOTSPOT_AP_SUPPORTS_HE}"

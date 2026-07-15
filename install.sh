@@ -65,19 +65,41 @@ install_deps() {
 copy_tree() {
     log "Installing library and assets to ${LIB_DIR}"
     mkdir -p "${LIB_DIR}"
-    rm -rf "${LIB_DIR:?}/lib" "${LIB_DIR:?}/configs" "${LIB_DIR:?}/templates"
+    # Code/asset dirs are always refreshed.
+    rm -rf "${LIB_DIR:?}/lib" "${LIB_DIR:?}/templates"
     cp -r "${SRC_DIR}/lib" "${LIB_DIR}/lib"
-    cp -r "${SRC_DIR}/configs" "${LIB_DIR}/configs"
     cp -r "${SRC_DIR}/templates" "${LIB_DIR}/templates"
+
+    # Preserve any existing user config across reinstalls. Only install the
+    # default config when none is present, and always keep a fresh reference
+    # copy as defaults.conf.example.
+    mkdir -p "${LIB_DIR}/configs"
+    if [[ ! -f "${LIB_DIR}/configs/defaults.conf" ]]; then
+        cp "${SRC_DIR}/configs/defaults.conf" "${LIB_DIR}/configs/defaults.conf"
+        log "Installed default config to ${LIB_DIR}/configs/defaults.conf"
+    else
+        log "Preserving existing config at ${LIB_DIR}/configs/defaults.conf"
+    fi
+    cp "${SRC_DIR}/configs/defaults.conf" "${LIB_DIR}/configs/defaults.conf.example"
+
     mkdir -p "${LIB_DIR}/runtime" "${LIB_DIR}/logs"
     chmod 755 "${LIB_DIR}/lib"/*.sh
 }
 
 install_bin() {
-    log "Installing executable to ${BIN_DIR}/hotspot"
-    mkdir -p "${BIN_DIR}"
-    cp "${SRC_DIR}/hotspot" "${BIN_DIR}/hotspot"
-    chmod 755 "${BIN_DIR}/hotspot"
+    log "Installing executable to ${LIB_DIR}/hotspot and symlinking ${BIN_DIR}/hotspot"
+    mkdir -p "${LIB_DIR}" "${BIN_DIR}"
+    cp "${SRC_DIR}/hotspot" "${LIB_DIR}/hotspot"
+    chmod 755 "${LIB_DIR}/hotspot"
+    ln -sf "${LIB_DIR}/hotspot" "${BIN_DIR}/hotspot"
+
+    # Some distros' sudo secure_path omits /usr/local/bin, so `sudo hotspot`
+    # fails with "command not found". Also symlink into /usr/bin, which is
+    # universally present on sudo's secure_path, so the command is reachable
+    # under privilege escalation regardless of sudo configuration.
+    if [[ "${BIN_DIR}" != "/usr/bin" ]] && [[ -d /usr/bin ]]; then
+        ln -sf "${LIB_DIR}/hotspot" /usr/bin/hotspot
+    fi
 }
 
 verify() {

@@ -57,9 +57,13 @@ diagnostics_recommendations() {
 
 # Check hostapd compatibility.
 diagnostics_hostapd_compat() {
+    local hv=""
+    hv="$(get_hostapd_version)"
     print_header "hostapd Compatibility"
-    print_kv "Version" "$(get_hostapd_version)"
-    print_kv "Config test" "$(hostapd -v >/dev/null 2>&1 && echo available || echo failed)"
+    print_kv "Version" "${hv:-unknown}"
+    # Note: `hostapd -v` exits non-zero on many builds, so base availability
+    # on whether the version string was actually produced.
+    print_kv "Config test" "$([[ -n "${hv}" ]] && echo available || echo failed)"
     print_kv "SAE (WPA3)" "$(hostapd -v 2>&1 | grep -qi sae && echo supported || echo unknown)"
 }
 

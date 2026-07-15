@@ -41,7 +41,9 @@ firewall_nft_apply() {
         return 0
     fi
 
-    nft -f - <<EOF
+    # Guard the nft invocation so a failure is returned (and reported
+    # cleanly by the caller) instead of aborting the whole script via set -e.
+    if ! nft -f - <<EOF
 table ip ${chain} {
     chain prerouting {
         type nat hook prerouting priority -100; policy accept;
@@ -59,8 +61,8 @@ table ip ${chain} {
     }
 }
 EOF
-
-    if [[ $? -ne 0 ]]; then
+    then
+        log_error "firewall" "Failed to apply nftables ruleset"
         return 1
     fi
 
@@ -105,21 +107,27 @@ firewall_ipt_apply() {
 
     # Check if MASQUERADE rule already exists
     if ! iptables -t nat -C "${chain}" -o "${uplink}" -s "${ap_subnet}" -j MASQUERADE 2>/dev/null; then
-        iptables -t nat -A "${chain}" -o "${uplink}" -s "${ap_subnet}" -j MASQUERADE -m comment --comment "hotspot_masquerade"
+        iptables -t nat -A "${chain}" -o "${uplink}" -s "${ap_subnet}" -j MASQUERADE -m comment --comment "hotspot_masquerade" || true
     fi
 
     # Hook into POSTROUTING if not already
     if ! iptables -t nat -C POSTROUTING -j "${chain}" 2>/dev/null; then
-        iptables -t nat -A POSTROUTING -j "${chain}" -m comment --comment "hotspot_jump"
+        iptables -t nat -A POSTROUTING -j "${chain}" -m comment --comment "hotspot_jump" || true
     fi
 
     # Forwarding rules
     if ! iptables -C FORWARD -i "${ap_iface}" -o "${uplink}" -j ACCEPT 2>/dev/null; then
-        iptables -A FORWARD -i "${ap_iface}" -o "${uplink}" -j ACCEPT -m comment --comment "hotspot_forward_up"
+        iptables -A FORWARD -i "${ap_iface}" -o "${uplink}" -j ACCEPT -m comment --comment "hotspot_forward_up" || true
     fi
 
     if ! iptables -C FORWARD -i "${uplink}" -o "${ap_iface}" -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; then
-        iptables -A FORWARD -i "${uplink}" -o "${ap_iface}" -m state --state ESTABLISHED,RELATED -j ACCEPT -m comment --comment "hotspot_forward_down"
+        iptables -A FORWARD -i "${uplink}" -o "${ap_iface}" -m state --state ESTABLISHED,RELATED -j ACCEPT -m comment --comment "hotspot_forward_down" || true
+    fi
+
+    # Verify the core MASQUERADE rule is present; if not, the apply failed.
+    if ! iptables -t nat -C "${chain}" -o "${uplink}" -s "${ap_subnet}" -j MASQUERADE 2>/dev/null; then
+        log_error "firewall" "Failed to install iptables MASQUERADE rule"
+        return 1
     fi
 
     state_set "FW_BACKEND" "iptables"
