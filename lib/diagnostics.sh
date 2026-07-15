@@ -41,6 +41,18 @@ diagnostics_recommendations() {
         recs+=("Regulatory domain not set. Run: sudo iw reg set ${HOTSPOT_COUNTRY}")
     fi
 
+    # Self-managed radio associated on a 5GHz NO-IR channel: single-radio
+    # concurrent STA+AP will fail because the AP is forced onto that channel.
+    for iface in "${HOTSPOT_WIRELESS_IFACES[@]}"; do
+        local sm_phy="${HOTSPOT_IFACE_PHY[${iface}]:-}"
+        local sm_ch="${HOTSPOT_IFACE_CHANNEL[${iface}]:-}"
+        [[ -z "${sm_phy}" || -z "${sm_ch}" || "${sm_ch}" == "0" ]] && continue
+        [[ "${sm_ch}" -le 14 ]] && continue
+        if phy_is_self_managed "${sm_phy}" && ! channel_ap_allowed "${sm_phy}" "${sm_ch}"; then
+            recs+=("Interface ${iface} (phy${sm_phy}) is a self-managed radio associated on 5GHz channel ${sm_ch}, which is NO-IR for AP mode. Single-radio concurrent STA+AP cannot work here. Connect the uplink to 2.4GHz (channels 1/6/11), or use a second, non-associated Wi-Fi adapter for the AP (5GHz channels 36-48).")
+        fi
+    done
+
     if is_container; then
         recs+=("Running in a container. Network namespace isolation may prevent hotspot from working.")
     fi
@@ -115,7 +127,11 @@ diagnostics_topology_analysis() {
     print_header "Topology Analysis"
 
     if [[ -n "${HOTSPOT_DEFAULT_ROUTE_IFACE}" ]]; then
-        select_hotspot_roles 2>/dev/null || true
+        # Run in a subshell: select_hotspot_roles() may hotspot_die (exit) on
+        # unsupported topologies (e.g. self-managed NO-IR concurrent, or no
+        # second adapter). Without isolation that would abort the whole
+        # diagnostic report before the Recommended Fixes section prints.
+        ( select_hotspot_roles ) 2>/dev/null || true
         interfaces_capabilities_summary
     else
         print_kv "Status" "Cannot analyze topology without internet connection"

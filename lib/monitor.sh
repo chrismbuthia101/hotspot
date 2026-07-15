@@ -51,10 +51,23 @@ monitor_recover() {
     log_info "monitor" "Recovery attempt ${HOTSPOT_MONITOR_RECOVERY_COUNT}/${HOTSPOT_MONITOR_MAX_RECOVERY}"
 
     if ! hostapd_health_check; then
+        # A NO-IR / self-managed regulatory rejection is permanent: retrying
+        # hostapd will fail identically every time (and would burn all recovery
+        # attempts, or kill this monitor via hotspot_die). Detect the reason
+        # recorded by hostapd_start() and stop trying, with actionable guidance.
+        if [[ "$(state_get "HOSTAPD_FAIL_REASON" "")" == "NO_IR" ]]; then
+            log_error "monitor" "hostapd cannot run on the selected channel: NO-IR regulatory limit (self-managed radio). Not retrying - this is a permanent hardware/driver restriction."
+            log_error "monitor" "Fix: connect the uplink Wi-Fi to a 2.4GHz network (channels 1/6/11), or use a second, non-associated Wi-Fi adapter for the AP."
+            HOTSPOT_MONITOR_RECOVERY_COUNT="${HOTSPOT_MONITOR_MAX_RECOVERY}"
+            return 1
+        fi
         log_info "monitor" "Restarting hostapd"
         hostapd_stop
         sleep 1
-        hostapd_start || log_error "monitor" "hostapd restart failed"
+        # Run in a subshell so a hotspot_die (e.g. a fresh NO-IR failure) exits
+        # only the attempt, not the whole monitor loop; the failure reason is
+        # persisted to the state file and picked up on the next iteration.
+        ( hostapd_start ) || log_error "monitor" "hostapd restart failed"
     fi
 
     if ! dnsmasq_health_check; then

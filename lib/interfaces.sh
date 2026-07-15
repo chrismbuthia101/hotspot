@@ -119,6 +119,16 @@ phy_supports_concurrent_sta_ap() {
     return 1
 }
 
+# Check whether a phy is self-managed (driver derives its own regulatory
+# state from firmware + the associated AP's country element, and ignores
+# `iw reg set`/global regulatory hints). `iw reg get` prints a per-phy block
+# headed e.g. `phy#0 (self-managed)` for such radios. Common on Intel
+# iwlwifi, many MediaTek mt76 (mt7921/mt7925), and Qualcomm ath10k/ath11k.
+phy_is_self_managed() {
+    local phy="$1"
+    iw reg get 2>/dev/null | grep -qE "^phy#${phy}[[:space:]]*\(self-managed\)"
+}
+
 # Get maximum interface count for a phy.
 phy_max_interfaces() {
     local phy="$1"
@@ -382,6 +392,27 @@ find_ap_iface() {
     return 1
 }
 
+# Determine whether concurrent (single-radio) STA+AP would be blocked by a
+# NO-IR restriction on the shared channel. In concurrent mode the AP is forced
+# onto the STA's current channel; if that channel is NO-IR for AP mode on this
+# phy, the concurrent hotspot cannot start. Returns 0 (blocked) only when we
+# can positively confirm the restriction, so we never skip a workable Scenario
+# 1 on a parse miss.
+concurrent_ap_channel_blocked() {
+    local phy="$1"
+    local uplink_iface="$2"
+    local sta_ch="${HOTSPOT_IFACE_CHANNEL[${uplink_iface}]:-}"
+
+    # Only 5GHz channels are at risk here; 2.4GHz (1-14) is reliably permitted.
+    [[ -z "${sta_ch}" || "${sta_ch}" == "0" ]] && return 1
+    [[ "${sta_ch}" -le 14 ]] && return 1
+
+    if ! channel_ap_allowed "${phy}" "${sta_ch}"; then
+        return 0
+    fi
+    return 1
+}
+
 # Determine hotspot scenario and assign uplink/AP roles.
 select_hotspot_roles() {
     local uplink_override="${1:-}"
@@ -462,14 +493,23 @@ select_hotspot_roles() {
         # Scenario 1: Same phy concurrent STA+AP
         if [[ -n "${uplink_phy}" ]] && phy_supports_concurrent_sta_ap "${uplink_phy}"; then
             if verify_ap_mode_runtime "${uplink_phy}"; then
-                HOTSPOT_SCENARIO="1"
-                HOTSPOT_SCENARIO_DESC="Internet via Wi-Fi STA -> Virtual AP (same adapter)"
-                HOTSPOT_AP_IFACE="${HOTSPOT_UPLINK_IFACE}"
-                HOTSPOT_AP_PHY="${uplink_phy}"
-                HOTSPOT_AP_IS_VIRTUAL=1
-                concurrent=1
-                log_info "interfaces" "Scenario 1: concurrent STA+AP on ${HOTSPOT_UPLINK_IFACE} (phy${uplink_phy})"
-                return 0
+                # A self-managed radio associated on a 5GHz channel will force
+                # the concurrent AP onto that same NO-IR channel and fail. If a
+                # second, non-associated adapter is available, prefer it (fall
+                # through to the dual-adapter search below) instead of picking a
+                # Scenario 1 that is guaranteed to fail at hostapd start.
+                if concurrent_ap_channel_blocked "${uplink_phy}" "${HOTSPOT_UPLINK_IFACE}"; then
+                    log_warn "interfaces" "Concurrent STA+AP on ${HOTSPOT_UPLINK_IFACE} (phy${uplink_phy}) blocked: STA channel ${HOTSPOT_IFACE_CHANNEL[${HOTSPOT_UPLINK_IFACE}]:-?} is NO-IR for AP mode (self-managed radio); looking for a second adapter"
+                else
+                    HOTSPOT_SCENARIO="1"
+                    HOTSPOT_SCENARIO_DESC="Internet via Wi-Fi STA -> Virtual AP (same adapter)"
+                    HOTSPOT_AP_IFACE="${HOTSPOT_UPLINK_IFACE}"
+                    HOTSPOT_AP_PHY="${uplink_phy}"
+                    HOTSPOT_AP_IS_VIRTUAL=1
+                    concurrent=1
+                    log_info "interfaces" "Scenario 1: concurrent STA+AP on ${HOTSPOT_UPLINK_IFACE} (phy${uplink_phy})"
+                    return 0
+                fi
             fi
         fi
 
@@ -478,6 +518,14 @@ select_hotspot_roles() {
         local ap_candidate=""
 
         if ! ap_candidate="$(find_ap_iface "${HOTSPOT_UPLINK_IFACE}")"; then
+            # Distinguish the two "no concurrent path" causes so the user gets
+            # an actionable message rather than a generic one.
+            if concurrent_ap_channel_blocked "${uplink_phy}" "${HOTSPOT_UPLINK_IFACE}"; then
+                hotspot_die "${HOTSPOT_EXIT_NO_CONCURRENT}" \
+                    "Concurrent STA+AP is blocked and no second wireless adapter is available." \
+                    "Uplink '${HOTSPOT_UPLINK_IFACE}' (phy${uplink_phy}) is a self-managed radio associated on 5GHz channel ${HOTSPOT_IFACE_CHANNEL[${HOTSPOT_UPLINK_IFACE}]:-?}, which is NO-IR for AP mode. The AP is forced onto that same channel and cannot transmit; 'iw reg set' cannot override a self-managed phy." \
+                    "Connect your uplink Wi-Fi to a 2.4GHz network (channels 1/6/11), or add a second, non-associated Wi-Fi adapter dedicated to the AP (it can use clean 5GHz non-DFS channels 36-48)."
+            fi
             hotspot_die "${HOTSPOT_EXIT_NO_CONCURRENT}" \
                 "Concurrent STA+AP not supported and no second wireless adapter available." \
                 "Uplink '${HOTSPOT_UPLINK_IFACE}' (phy${uplink_phy}) cannot run STA and AP simultaneously." \
@@ -547,16 +595,29 @@ remove_virtual_ap_iface() {
 }
 
 # Configure AP capabilities after role selection.
-# Check whether a given channel is permitted for AP (master) mode on the
-# radio, i.e. not flagged NO-IR / disabled by the active regulatory domain.
-# Returns 0 if allowed, 1 if restricted. If the frequency list can't be read
-# (e.g. parse miss), we do NOT block startup on that uncertainty.
+# Check whether a given channel is permitted for AP (master) mode on a
+# specific phy, i.e. not flagged NO-IR / disabled by that phy's active
+# regulatory state. Returns 0 if allowed, 1 if restricted. If the channel
+# line can't be found (genuine parse miss), we do NOT block startup on that
+# uncertainty.
+#
+# Notes:
+#   * The lookup is scoped to the AP's own phy via `iw phy phyN info` rather
+#     than the global `iw list`, which merges every radio and gives wrong
+#     answers on multi-adapter setups (and matters for self-managed phys).
+#   * Modern `iw` (>=5.x) prints fractional frequencies, e.g.
+#     "* 5240.0 MHz [48] (22.0 dBm) (no IR)". The channel is matched by its
+#     bracket token "[48]" so both "5240" and "5240.0" formats are handled;
+#     the previous "[0-9]+ MHz" regex silently failed on the fractional form
+#     and let NO-IR channels through into hostapd.
 channel_ap_allowed() {
-    local channel="$1"
+    local phy="$1"
+    local channel="$2"
     local line=""
-    line="$(iw list 2>/dev/null | grep -E "^[[:space:]]*\*[[:space:]]+[0-9]+ MHz \[${channel}\]" | head -1)"
+
+    line="$(get_phy_info "${phy}" | grep -E "^[[:space:]]*\*[[:space:]]+[0-9.]+ MHz \[${channel}\]([[:space:]]|\$)" | head -1)"
     [[ -z "${line}" ]] && return 0
-    if echo "${line}" | grep -qiE "NO-IR|disabled"; then
+    if echo "${line}" | grep -qiE "no[ -]?IR|disabled"; then
         return 1
     fi
     return 0
@@ -568,6 +629,27 @@ configure_ap_capabilities() {
     if [[ -z "${phy}" ]]; then
         phy="$(detect_iface_phy "${HOTSPOT_AP_IFACE}")"
         HOTSPOT_AP_PHY="${phy}"
+    fi
+
+    # Apply the configured regulatory domain BEFORE probing/selecting a
+    # channel or checking AP-mode permission below. Previously this only
+    # happened inside hostapd_generate_config(), which runs after this
+    # function. That meant channel_ap_allowed() was evaluated against
+    # whatever regulatory domain the kernel happened to have at boot --
+    # typically the generic "00" world domain, which marks nearly all 5GHz
+    # channels NO-IR for AP/master mode. As a result, 5GHz hotspots were
+    # rejected even when the configured country fully permits AP mode on
+    # that channel. Setting it here, first, fixes that.
+    if [[ "${HOTSPOT_COUNTRY}" != "${HOTSPOT_REG_DOMAIN}" ]]; then
+        log_info "interfaces" "Setting regulatory domain: ${HOTSPOT_COUNTRY}"
+        if iw reg set "${HOTSPOT_COUNTRY}" 2>/dev/null; then
+            # Give the kernel a moment to update its channel list before
+            # we query it again.
+            sleep 0.2
+            detect_reg_domain
+        else
+            log_warn "interfaces" "Could not set regulatory domain to ${HOTSPOT_COUNTRY}"
+        fi
     fi
 
     phy_detect_capabilities "${phy}"
@@ -596,11 +678,26 @@ configure_ap_capabilities() {
     # AP shares the STA's channel, so if that channel is NO-IR (typically
     # forced by the upstream Wi-Fi AP's regulatory domain on the shared radio)
     # the hotspot cannot start on it.
-    if ! channel_ap_allowed "${HOTSPOT_AP_CHANNEL}"; then
-        hotspot_die "${HOTSPOT_EXIT_NO_INTERFACE}" \
-            "Selected AP channel ${HOTSPOT_AP_CHANNEL} (${HOTSPOT_AP_FREQ} MHz) is not permitted for AP mode (NO-IR / disabled) in the current regulatory domain." \
-            "The connected Wi-Fi uplink forces this restriction on the shared radio, and concurrent STA+AP requires the AP to use the same channel." \
-            "Connect your Wi-Fi to a 2.4 GHz network (channels 1/6/11 are always allowed for AP), or to a 5 GHz network whose regulatory domain permits AP on that channel, then run 'sudo hotspot start' again. You can try: sudo iw reg set ${HOTSPOT_COUNTRY}"
+    if ! channel_ap_allowed "${phy}" "${HOTSPOT_AP_CHANNEL}"; then
+        if [[ "${HOTSPOT_AP_IS_VIRTUAL}" -eq 1 ]] && phy_is_self_managed "${phy}"; then
+            # Self-managed phy (Intel iwlwifi / MediaTek mt76 / Qualcomm ath1xk):
+            # the driver ignores `iw reg set` and derives its own permitted
+            # channels from firmware + the associated AP's country element. On a
+            # 5GHz STA channel these radios mark the shared channel NO-IR (at
+            # best IR-CONCURRENT, which firmware does not honour for the AP
+            # netdev role), so there is no reg-set or channel-picking trick that
+            # can start a concurrent AP here. This is a driver/hardware limit,
+            # not a config problem.
+            hotspot_die "${HOTSPOT_EXIT_NO_CONCURRENT}" \
+                "Concurrent AP not permitted on channel ${HOTSPOT_AP_CHANNEL} (${HOTSPOT_AP_FREQ} MHz): the radio (phy${phy}) is self-managed and marks this 5GHz channel NO-IR for AP mode." \
+                "In single-radio STA+AP the AP is forced onto the uplink's channel (${HOTSPOT_AP_CHANNEL}). This self-managed driver won't grant AP-role radiation there (IR-CONCURRENT is not honoured for a full AP), and 'iw reg set' cannot override it." \
+                "Fix by either: (1) connecting your uplink Wi-Fi to a 2.4GHz network (channels 1/6/11 are reliably AP-permitted), or (2) adding a second, non-associated Wi-Fi adapter dedicated to the AP (it can use clean 5GHz non-DFS channels 36-48)."
+        else
+            hotspot_die "${HOTSPOT_EXIT_NO_INTERFACE}" \
+                "Selected AP channel ${HOTSPOT_AP_CHANNEL} (${HOTSPOT_AP_FREQ} MHz) is not permitted for AP mode (NO-IR / disabled) in the current regulatory domain." \
+                "The connected Wi-Fi uplink forces this restriction on the shared radio, and concurrent STA+AP requires the AP to use the same channel." \
+                "Connect your Wi-Fi to a 2.4 GHz network (channels 1/6/11 are always allowed for AP), or to a 5 GHz network whose regulatory domain permits AP on that channel, then run 'sudo hotspot start' again. You can try: sudo iw reg set ${HOTSPOT_COUNTRY}"
+        fi
     fi
 
     build_ht_capab "${phy}"

@@ -121,11 +121,32 @@ hostapd_generate_config() {
             ;;
     esac
 
-    # Set regulatory domain if needed
+    # Safety-net fallback: normally configure_ap_capabilities() (in
+    # interfaces.sh) already applied HOTSPOT_COUNTRY before the AP channel
+    # was chosen/validated, so this is a no-op in the common path. It stays
+    # here in case hostapd_generate_config() is ever called directly without
+    # going through configure_ap_capabilities() first (e.g. `hostapd
+    # -validate`), so the generated config is never missing a country code.
     if [[ "${HOTSPOT_COUNTRY}" != "${HOTSPOT_REG_DOMAIN}" ]]; then
         log_info "hostapd" "Setting regulatory domain: ${HOTSPOT_COUNTRY}"
-        iw reg set "${HOTSPOT_COUNTRY}" 2>/dev/null || \
+        if iw reg set "${HOTSPOT_COUNTRY}" 2>/dev/null; then
+            sleep 0.2
+            detect_reg_domain
+        else
             log_warn "hostapd" "Could not set regulatory domain to ${HOTSPOT_COUNTRY}"
+        fi
+    fi
+
+    # DFS support: 5GHz channels 52-144 (UNII-2/2e) require radar detection
+    # (DFS) before hostapd can transmit on them. Without ieee80211h=1,
+    # hostapd either refuses to start on these channels or starts without
+    # doing the required Channel Availability Check, so these channels
+    # previously appeared to just fail silently on 5GHz.
+    if [[ "${HOTSPOT_AP_HW_MODE}" == "a" ]] && \
+       [[ "${HOTSPOT_AP_CHANNEL}" -ge 52 ]] && \
+       [[ "${HOTSPOT_AP_CHANNEL}" -le 144 ]]; then
+        extra="ieee80211h=1"
+        log_info "hostapd" "Channel ${HOTSPOT_AP_CHANNEL} requires DFS; enabling ieee80211h"
     fi
 
     render_template "${template}" "${HOTSPOT_HOSTAPD_CONF}" \
@@ -207,11 +228,30 @@ hostapd_start() {
     if ! pid_is_running "${HOTSPOT_HOSTAPD_PID_FILE}"; then
         local err_log=""
         err_log="$(tail -20 "${HOTSPOT_HOSTAPD_LOG}" 2>/dev/null || true)"
+
+        # Safety net: if the pre-start checks in configure_ap_capabilities()
+        # didn't catch it, hostapd itself may reject the channel with a NO-IR /
+        # "not allowed for AP mode" driver error (typical of self-managed radios
+        # forced onto the STA's 5GHz channel). Translate that cryptic log into
+        # accurate guidance instead of the generic "update driver/firmware" hint,
+        # and record the reason so the monitor doesn't waste recovery attempts
+        # retrying a permanent regulatory failure.
+        if echo "${err_log}" | grep -qiE "not allowed for AP mode|no[ -]?IR"; then
+            state_set "HOSTAPD_FAIL_REASON" "NO_IR"
+            hotspot_die "${HOTSPOT_EXIT_HOSTAPD_FAIL}" \
+                "hostapd failed to start: channel ${HOTSPOT_AP_CHANNEL} (${HOTSPOT_AP_FREQ} MHz) is not allowed for AP mode (NO-IR)." \
+                "The radio (phy${HOTSPOT_AP_PHY}) will not transmit on this channel in AP mode. On self-managed drivers (Intel iwlwifi / MediaTek mt76 / Qualcomm ath1xk) this is a firmware/regulatory limit that 'iw reg set' cannot override, and in single-radio STA+AP the AP is forced onto the uplink's channel." \
+                "Connect your uplink Wi-Fi to a 2.4GHz network (channels 1/6/11), or add a second, non-associated Wi-Fi adapter dedicated to the AP (clean 5GHz non-DFS channels 36-48). Log tail: ${err_log}"
+        fi
+
+        state_set "HOSTAPD_FAIL_REASON" "UNKNOWN"
         hotspot_die "${HOTSPOT_EXIT_HOSTAPD_FAIL}" \
             "hostapd failed to start." \
             "Check ${HOTSPOT_HOSTAPD_LOG} for details." \
             "Common fixes: update driver/firmware, try 2.4GHz channel, check regulatory domain. Log tail: ${err_log}"
     fi
+
+    state_set "HOSTAPD_FAIL_REASON" ""
 
     pid="$(cat "${HOTSPOT_HOSTAPD_PID_FILE}")"
     state_set "HOSTAPD_PID" "${pid}"
