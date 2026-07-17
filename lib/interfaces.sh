@@ -298,20 +298,35 @@ verify_ap_mode_runtime() {
     local family=""
     local result=0
 
-    driver="$(detect_iface_driver "$(iw dev | awk '/Interface/{print $2}' | head -1)" 2>/dev/null || echo unknown)"
+    driver="$(detect_iface_driver "$(iw dev 2>/dev/null | awk '/Interface/{print $2}' | head -1)" 2>/dev/null || echo unknown)"
     family="$(get_driver_family "${driver}")"
 
     log_debug "interfaces" "Runtime AP verification on phy${phy} (driver family: ${family})"
 
-    # Remove stale test interface if present
-    iw dev "${test_iface}" del 2>/dev/null || true
+    # Fragile USB drivers (Realtek / unknown) are known to either reject AP
+    # mode at runtime or get destabilized by the probe itself (the interface
+    # can drop off the bus). Trust the static iw capability check for them and
+    # skip the destructive probe entirely.
+    if [[ "${family}" == "realtek" || "${family}" == "generic" ]]; then
+        log_debug "interfaces" "Skipping destructive AP probe on ${family} driver (phy${phy}); relying on static capability check"
+        return 0
+    fi
 
-    if ! iw phy "phy${phy}" interface add "${test_iface}" type __ap 2>/dev/null; then
-        log_warn "interfaces" "Runtime AP probe failed on phy${phy}"
+    # Only attempt to remove a stale test interface if it actually exists,
+    # so we never log a spurious "timed out" warning for a no-op.
+    if iw dev 2>/dev/null | grep -q "Interface: ${test_iface}"; then
+        hotspot_run_best "iw del ${test_iface}" -- iw dev "${test_iface}" del || true
+    fi
+
+    if ! hotspot_run "${HOTSPOT_CMD_TIMEOUT}" "iw add ${test_iface} on phy${phy}" -- \
+            iw phy "phy${phy}" interface add "${test_iface}" type __ap; then
+        log_debug "interfaces" "Runtime AP probe failed or timed out on phy${phy}"
         result=1
     else
         log_debug "interfaces" "Runtime AP probe succeeded on phy${phy}"
-        iw dev "${test_iface}" del 2>/dev/null || true
+        if iw dev 2>/dev/null | grep -q "Interface: ${test_iface}"; then
+            hotspot_run_best "iw del ${test_iface}" -- iw dev "${test_iface}" del || true
+        fi
         result=0
     fi
 
@@ -351,12 +366,40 @@ iface_supports_ap() {
     return 0
 }
 
+# Score an AP-capable interface by driver family so the most reliable adapter
+# is preferred as the access point. Fragile USB drivers (Realtek) score low;
+# Atheros/MediaTek/Intel score high. Returns a numeric score on stdout.
+iface_ap_score() {
+    local iface="$1"
+    local driver="${HOTSPOT_IFACE_DRIVER[${iface}]:-}"
+    local family=""
+    local score=1
+
+    family="$(get_driver_family "${driver}")"
+    case "${family}" in
+        realtek)  score=$((score - 3)) ;;
+        generic)  score=$((score - 1)) ;;
+        atheros|mediatek|intel) score=$((score + 2)) ;;
+    esac
+
+    # Prefer USB for dedicated AP when uplink is internal
+    if [[ "${HOTSPOT_IFACE_BUS[${iface}]}" == "usb" ]]; then
+        score=$((score + 1))
+    fi
+    # Prefer PCI for dedicated AP when uplink is USB
+    if [[ "${HOTSPOT_IFACE_BUS[${iface}]}" == "pci" ]]; then
+        score=$((score + 1))
+    fi
+
+    printf '%s' "${score}"
+}
+
 # Find best AP-capable wireless interface excluding a given iface.
 find_ap_iface() {
     local exclude_iface="${1:-}"
     local iface=""
     local best_iface=""
-    local best_score=0
+    local best_score=-1000
     local score=0
 
     for iface in "${HOTSPOT_WIRELESS_IFACES[@]}"; do
@@ -369,15 +412,11 @@ find_ap_iface() {
             continue
         fi
 
-        score=1
-        # Prefer USB for dedicated AP when uplink is internal
-        if [[ "${HOTSPOT_IFACE_BUS[${iface}]}" == "usb" ]]; then
-            score=$((score + 2))
-        fi
-        # Prefer PCI for dedicated AP when uplink is USB
-        if [[ "${HOTSPOT_IFACE_BUS[${iface}]}" == "pci" ]]; then
-            score=$((score + 2))
-        fi
+        # Any AP-capable adapter is acceptable. Prefer the most reliable one
+        # (driver-family aware: Atheros/MediaTek/Intel score high, fragile
+        # Realtek USB scores low) but never reject a working candidate just
+        # because its score is negative.
+        score="$(iface_ap_score "${iface}")"
 
         if (( score > best_score )); then
             best_score="${score}"
@@ -453,10 +492,40 @@ select_hotspot_roles() {
                 "Driver may not support AP mode or runtime verification failed." \
                 "Try a different wireless adapter or run 'hotspot diagnose'."
         fi
+
         HOTSPOT_AP_IFACE="${ap_override}"
         HOTSPOT_AP_PHY="${HOTSPOT_IFACE_PHY[${ap_override}]:-}"
-        HOTSPOT_SCENARIO="manual"
-        HOTSPOT_SCENARIO_DESC="Manual interface selection"
+
+        # Same iface for uplink and AP means a single adapter must run STA and
+        # AP concurrently. Verify that is actually possible before proceeding,
+        # otherwise hostapd will fail later with a confusing error.
+        if [[ "${HOTSPOT_UPLINK_IFACE}" == "${HOTSPOT_AP_IFACE}" ]]; then
+            if ! phy_supports_concurrent_sta_ap "${HOTSPOT_AP_PHY}"; then
+                hotspot_die "${HOTSPOT_EXIT_NO_CONCURRENT}"                     "A single adapter (${HOTSPOT_AP_IFACE}) cannot act as both uplink and AP."                     "The interface/radio does not support concurrent STA+AP operation."                     "Add a second Wi-Fi adapter, use Ethernet as the uplink, or connect this adapter to a 2.4GHz network and rely on concurrent mode."
+            fi
+            if concurrent_ap_channel_blocked "${HOTSPOT_AP_PHY}" "${HOTSPOT_AP_IFACE}"; then
+                hotspot_die "${HOTSPOT_EXIT_NO_CONCURRENT}"                     "A single adapter (${HOTSPOT_AP_IFACE}) cannot run concurrent STA+AP on its current channel."                     "The radio is self-managed and associated on a 5GHz NO-IR channel; the AP would be forced onto that channel and cannot transmit."                     "Connect this adapter to a 2.4GHz network (channels 1/6/11), add a second Wi-Fi adapter, or use Ethernet as the uplink."
+            fi
+        fi
+
+        # When both the uplink and the AP are wireless (and distinct) the user
+        # is asking for the "two wireless adapters" topology: one interface is
+        # the internet input (STA) and the other is the access point.
+        local uplink_type="${HOTSPOT_IFACE_TYPE[${HOTSPOT_UPLINK_IFACE}]:-unknown}"
+        local ap_family="$(get_driver_family "${HOTSPOT_IFACE_DRIVER[${HOTSPOT_AP_IFACE}]:-}")"
+        if [[ "${ap_family}" == "realtek" || "${ap_family}" == "generic" ]]; then
+            log_warn "interfaces" "Explicit AP '${HOTSPOT_AP_IFACE}' uses a fragile driver (${ap_family}); it may fail as an access point. For reliability, prefer an Atheros/MediaTek/Intel adapter as --iface, or use Ethernet as the uplink."
+        fi
+        if [[ "${uplink_type}" == "wireless" ]] && \
+           [[ "${HOTSPOT_UPLINK_IFACE}" != "${HOTSPOT_AP_IFACE}" ]] && \
+           [[ "${HOTSPOT_IFACE_TYPE[${HOTSPOT_AP_IFACE}]:-}" == "wireless" ]]; then
+            HOTSPOT_SCENARIO="5"
+            HOTSPOT_SCENARIO_DESC="Internet via Wi-Fi STA (input) -> Wi-Fi AP (two adapters)"
+            log_info "interfaces" "Scenario 5: uplink(input)=${HOTSPOT_UPLINK_IFACE} ap=${HOTSPOT_AP_IFACE}"
+        else
+            HOTSPOT_SCENARIO="manual"
+            HOTSPOT_SCENARIO_DESC="Manual interface selection"
+        fi
         return 0
     fi
 
@@ -520,11 +589,24 @@ select_hotspot_roles() {
         if ! ap_candidate="$(find_ap_iface "${HOTSPOT_UPLINK_IFACE}")"; then
             # Distinguish the two "no concurrent path" causes so the user gets
             # an actionable message rather than a generic one.
+            local wireless_count="${#HOTSPOT_WIRELESS_IFACES[@]}"
             if concurrent_ap_channel_blocked "${uplink_phy}" "${HOTSPOT_UPLINK_IFACE}"; then
+                if [[ "${wireless_count}" -le 1 ]]; then
+                    hotspot_die "${HOTSPOT_EXIT_NO_CONCURRENT}" \
+                        "Only one wireless adapter (${HOTSPOT_UPLINK_IFACE}) is present and it cannot run concurrent STA+AP on its current channel." \
+                        "The radio is self-managed and associated on 5GHz channel ${HOTSPOT_IFACE_CHANNEL[${HOTSPOT_UPLINK_IFACE}]:-?}, which is NO-IR for AP mode; the AP would be forced onto that channel and cannot transmit. 'iw reg set' cannot override a self-managed phy." \
+                        "Options: (1) connect this Wi-Fi to a 2.4GHz network (channels 1/6/11) and use concurrent STA+AP, (2) add a second Wi-Fi adapter dedicated to the AP, or (3) use an Ethernet uplink."
+                fi
                 hotspot_die "${HOTSPOT_EXIT_NO_CONCURRENT}" \
-                    "Concurrent STA+AP is blocked and no second wireless adapter is available." \
+                    "Concurrent STA+AP is blocked and no usable second wireless adapter is available." \
                     "Uplink '${HOTSPOT_UPLINK_IFACE}' (phy${uplink_phy}) is a self-managed radio associated on 5GHz channel ${HOTSPOT_IFACE_CHANNEL[${HOTSPOT_UPLINK_IFACE}]:-?}, which is NO-IR for AP mode. The AP is forced onto that same channel and cannot transmit; 'iw reg set' cannot override a self-managed phy." \
                     "Connect your uplink Wi-Fi to a 2.4GHz network (channels 1/6/11), or add a second, non-associated Wi-Fi adapter dedicated to the AP (it can use clean 5GHz non-DFS channels 36-48)."
+            fi
+            if [[ "${wireless_count}" -le 1 ]]; then
+                hotspot_die "${HOTSPOT_EXIT_NO_CONCURRENT}" \
+                    "Only one wireless adapter (${HOTSPOT_UPLINK_IFACE}) is present and it cannot run STA and AP simultaneously." \
+                    "A single adapter must support concurrent STA+AP to share its own radio as the AP, and this one does not (or its driver rejects it)." \
+                    "Add a second Wi-Fi adapter, use Ethernet as the uplink, or connect this adapter to a 2.4GHz network and rely on concurrent mode."
             fi
             hotspot_die "${HOTSPOT_EXIT_NO_CONCURRENT}" \
                 "Concurrent STA+AP not supported and no second wireless adapter available." \
@@ -534,6 +616,22 @@ select_hotspot_roles() {
 
         HOTSPOT_AP_IFACE="${ap_candidate}"
         HOTSPOT_AP_PHY="${HOTSPOT_IFACE_PHY[${HOTSPOT_AP_IFACE}]:-}"
+
+        # Auto-prefer the more reliable adapter as the AP. If the chosen AP
+        # candidate is a fragile driver (e.g. Realtek) while the uplink
+        # adapter is not, swap roles: the uplink becomes the AP and the
+        # candidate becomes the internet input.
+        local ap_family="$(get_driver_family "${HOTSPOT_IFACE_DRIVER[${HOTSPOT_AP_IFACE}]:-}")"
+        local uplink_family="$(get_driver_family "${HOTSPOT_IFACE_DRIVER[${HOTSPOT_UPLINK_IFACE}]:-}")"
+        if [[ "${ap_family}" == "realtek" || "${ap_family}" == "generic" ]] && \
+           [[ "${uplink_family}" != "realtek" && "${uplink_family}" != "generic" ]]; then
+            log_info "interfaces" "Swapping roles: '${HOTSPOT_AP_IFACE}' (${ap_family}) is fragile as AP; using '${HOTSPOT_UPLINK_IFACE}' (${uplink_family}) as the AP instead"
+            local old_uplink="${HOTSPOT_UPLINK_IFACE}"
+            HOTSPOT_UPLINK_IFACE="${HOTSPOT_AP_IFACE}"
+            HOTSPOT_AP_IFACE="${old_uplink}"
+            HOTSPOT_AP_PHY="${HOTSPOT_IFACE_PHY[${HOTSPOT_AP_IFACE}]:-}"
+            uplink_bus="${HOTSPOT_IFACE_BUS[${HOTSPOT_UPLINK_IFACE}]:-}"
+        fi
 
         if [[ "${uplink_bus}" == "usb" ]]; then
             HOTSPOT_SCENARIO="3"
@@ -741,7 +839,11 @@ interfaces_capabilities_summary() {
     if [[ -n "${HOTSPOT_SCENARIO}" ]]; then
         print_header "Selected Topology"
         print_kv "Scenario" "${HOTSPOT_SCENARIO}: ${HOTSPOT_SCENARIO_DESC}"
-        print_kv "Uplink" "${HOTSPOT_UPLINK_IFACE}"
+        local _uplink_role="uplink"
+        if [[ "${HOTSPOT_IFACE_TYPE[${HOTSPOT_UPLINK_IFACE}]:-}" == "wireless" ]]; then
+            _uplink_role="input (Wi-Fi STA)"
+        fi
+        print_kv "Uplink" "${HOTSPOT_UPLINK_IFACE} (${_uplink_role})"
         print_kv "AP interface" "${HOTSPOT_AP_IFACE}"
         print_kv "AP PHY" "phy${HOTSPOT_AP_PHY}"
         print_kv "Virtual AP" "$([[ ${HOTSPOT_AP_IS_VIRTUAL} -eq 1 ]] && echo yes || echo no)"

@@ -204,20 +204,6 @@ freq_to_channel() {
     printf '%s' "${channel}"
 }
 
-# Get NetworkManager device state.
-detect_nm_state() {
-    local iface="$1"
-    local state=""
-
-    if ! command_exists nmcli; then
-        printf 'unavailable'
-        return 0
-    fi
-
-    state="$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | grep "^${iface}:" | cut -d: -f2)"
-    printf '%s' "${state:-unknown}"
-}
-
 # Get chipset description from driver and PCI/USB IDs.
 detect_iface_chipset() {
     local iface="$1"
@@ -261,6 +247,29 @@ detect_reg_domain() {
     if [[ -z "${HOTSPOT_REG_DOMAIN}" ]]; then
         HOTSPOT_REG_DOMAIN="00"
     fi
+}
+
+# Find a wireless interface name for a given phy index (used to recover from a
+# USB adapter that re-enumerated and changed its iface name). Prints the first
+# matching iface or nothing.
+phy_find_iface() {
+    local phy="$1"
+    iw dev 2>/dev/null | awk -v p="phy${phy}" '/phy#/{cur=$1} /Interface/{if (cur==p) print $2}' | head -1
+}
+
+# Get NetworkManager device state (timeout-wrapped so a wedged D-Bus cannot
+# hang callers).
+detect_nm_state() {
+    local iface="$1"
+    local state=""
+
+    if ! command_exists nmcli; then
+        printf 'unavailable'
+        return 0
+    fi
+
+    state="$(timeout "${HOTSPOT_CMD_TIMEOUT:-15}" nmcli -t -f DEVICE,STATE device status 2>/dev/null | grep "^${iface}:" | cut -d: -f2)"
+    printf '%s' "${state:-unknown}"
 }
 
 # Enumerate all network interfaces.

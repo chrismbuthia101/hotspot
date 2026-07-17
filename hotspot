@@ -86,7 +86,8 @@ ${COLOR_BOLD}Global options:${COLOR_RESET}
 
 ${COLOR_BOLD}Examples:${COLOR_RESET}
   sudo hotspot start
-  sudo hotspot start --uplink eth0 --iface wlan1
+  sudo hotspot start --uplink eth0 --iface wlan1   # Ethernet in -> Wi-Fi AP
+  sudo hotspot start --uplink wlan0 --iface wlan1  # Wi-Fi input -> Wi-Fi AP
   sudo hotspot diagnose
   sudo hotspot clients
   sudo hotspot stop
@@ -197,6 +198,20 @@ cmd_start() {
         return 0
     fi
 
+    # If startup fails partway through, revert any network/interface changes
+    # so we never leave an adapter in a broken or unmanaged state. The EXIT
+    # trap reverts only when the success flag is not set; on a normal return
+    # (success) it is a no-op.
+    HOTSPOT_START_OK=0
+    hotspot_start_exit_trap() {
+        if [[ "${HOTSPOT_START_OK}" -eq 1 ]]; then
+            return 0
+        fi
+        log_error "hotspot" "Startup did not complete; reverting changes (hostapd/dnsmasq/firewall/interface state)"
+        cleanup_stop 2>/dev/null || true
+    }
+    trap 'hotspot_start_exit_trap' EXIT
+
     network_prepare
     hostapd_start
     dnsmasq_start
@@ -205,6 +220,9 @@ cmd_start() {
     if [[ "${HOTSPOT_NO_MONITOR}" -eq 0 ]]; then
         monitor_start
     fi
+
+    HOTSPOT_START_OK=1
+    trap - EXIT
 
     log_info "hotspot" "Hotspot is up"
     print_header "Hotspot active"

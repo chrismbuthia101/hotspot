@@ -213,6 +213,9 @@ load_config() {
     HOTSPOT_HOSTAPD_DRIVER="${HOTSPOT_HOSTAPD_DRIVER:-nl80211}"
     HOTSPOT_IGNORE_BROADCAST_SSID="${HOTSPOT_IGNORE_BROADCAST_SSID:-0}"
     HOTSPOT_BRIDGE_MODE="${HOTSPOT_BRIDGE_MODE:-0}"
+    HOTSPOT_STA_SSID="${HOTSPOT_STA_SSID:-}"
+    HOTSPOT_STA_PASSWORD="${HOTSPOT_STA_PASSWORD:-}"
+    HOTSPOT_CMD_TIMEOUT="${HOTSPOT_CMD_TIMEOUT:-15}"
 
     if [[ "${HOTSPOT_DEBUG}" -eq 1 ]]; then
         HOTSPOT_LOG_LEVEL="DEBUG"
@@ -223,6 +226,44 @@ load_config() {
 
     HOTSPOT_LOG_LEVEL_NUM="$(hotspot_log_level_to_num "${HOTSPOT_LOG_LEVEL}")"
     log_debug "utils" "Loaded config: ${config_file}"
+}
+
+# Default wall-clock timeout (seconds) applied to external mutating commands
+# (ip/nmcli/iw) so a wedged driver or unresponsive D-Bus can never hang
+# `hotspot start` indefinitely. Tune via HOTSPOT_CMD_TIMEOUT in config.
+HOTSPOT_CMD_TIMEOUT="${HOTSPOT_CMD_TIMEOUT:-15}"
+
+# Run an external command under `timeout`, with logging and dry-run support.
+# Usage: hotspot_run <secs> <desc> -- <cmd> [args...]
+#   - In dry-run mode, only logs the intent and returns 0 (does NOT run).
+#   - On timeout/non-zero exit, returns non-zero so the caller can decide.
+#   - stderr is suppressed; callers that need errors should capture logs.
+hotspot_run() {
+    local secs="$1"; shift
+    local desc="$1"; shift
+    shift  # drop the "--" separator
+
+    if [[ "${HOTSPOT_DRY_RUN}" -eq 1 ]]; then
+        log_info "utils" "[dry-run] ${desc}: $*"
+        return 0
+    fi
+
+    log_debug "utils" "Running (${secs}s): ${desc} -> $*"
+    timeout "${secs}" "$@" 2>/dev/null
+}
+
+# Run an external command under the default timeout; best-effort (never
+# aborts the caller under set -e). Usage: hotspot_run_best <desc> -- <cmd...>
+hotspot_run_best() {
+    local desc="$1"; shift
+    shift
+    if [[ "${HOTSPOT_DRY_RUN}" -eq 1 ]]; then
+        log_info "utils" "[dry-run] ${desc}: $*"
+        return 0
+    fi
+    timeout "${HOTSPOT_CMD_TIMEOUT}" "$@" 2>/dev/null || \
+        log_warn "utils" "Command timed out or failed (${desc}): $*"
+    return 0
 }
 
 # Run a command with logging; respect dry-run mode.

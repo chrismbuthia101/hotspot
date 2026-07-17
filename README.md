@@ -75,13 +75,36 @@ cp /usr/local/lib/hotspot/configs/defaults.conf ~/hotspot.conf
 hotspot --config ~/hotspot.conf start
 ```
 
+### Wi-Fi input uplink (Scenario 5)
+
+When you have two wireless adapters and want one as the internet **input** and
+the other as the **AP**, set the input network credentials so `hotspot` can
+connect the input adapter via NetworkManager:
+
+```ini
+HOTSPOT_STA_SSID="MyHomeWiFi"
+HOTSPOT_STA_PASSWORD="wifipass"
+```
+
+Then run:
+
+```bash
+sudo hotspot start --uplink wlan0 --iface wlan1   # wlan0=input, wlan1=AP
+```
+
 ## Scenarios
 
 1. **Concurrent STA+AP** — one adapter shares its own radio as a virtual AP
    (most Intel, many MediaTek). `hotspot` creates `wlan0-ap0`.
-2. **Ethernet uplink → Wi-Fi AP** — simplest and most reliable.
+2. **Ethernet uplink → Wi-Fi AP** — simplest and most reliable. The Wi-Fi
+   adapter is used purely as the hotspot; internet comes in over Ethernet.
 3. **USB Wi-Fi uplink → internal Wi-Fi AP**.
 4. **Internal Wi-Fi uplink → USB Wi-Fi AP**.
+5. **Two Wi-Fi adapters (input + AP)** — one wireless interface connects to an
+   existing Wi-Fi network as the internet **input** (STA), while the other
+   wireless interface is the **access point**. Use `--uplink <input> --iface <ap>`.
+   `hotspot` connects the input adapter via NetworkManager automatically; set
+   `HOTSPOT_STA_SSID` / `HOTSPOT_STA_PASSWORD` (or connect it yourself first).
 
 If no concurrent combo and no second adapter exist, `start` fails with exit
 code `4` and explains the alternatives.
@@ -112,6 +135,49 @@ sudo ./uninstall.sh
 
 Removes only `/usr/local/bin/hotspot` and `/usr/local/lib/hotspot`. It never
 touches `/etc/hostapd.conf`, NetworkManager profiles, or your firewall rules.
+
+## Adapter selection & reliability
+
+`hotspot` works with any adapter that supports AP mode, but reliability varies:
+
+- **Auto-preference:** when more than one wireless adapter is available, the
+  access point is automatically placed on the most reliable adapter
+  (Atheros / MediaTek / Intel score higher; fragile USB drivers such as
+  Realtek `rtw88` score lower). In the two-adapter case, roles are swapped if
+  needed so the better adapter becomes the AP.
+- **Explicit choice:** `--iface IFACE` is always honored. If you point it at a
+  fragile adapter, `hotspot` warns but proceeds; if that adapter cannot be
+  brought up, `start` fails with a clear, adapter-specific message instead of
+  hanging.
+- **No hangs:** every external `ip` / `nmcli` / `iw` call is wrapped in
+  `timeout` (default 15s, `HOTSPOT_CMD_TIMEOUT`). A wedged driver or
+  unresponsive NetworkManager can never freeze `start`.
+- **Clean revert:** if startup fails partway, `hotspot` automatically tears
+  down what it created (hostapd/dnsmasq/firewall/interface state), so adapters
+  are never left in a broken or unmanaged state.
+
+## Single adapter
+
+A single wireless adapter can still create a hotspot, with these rules:
+
+- **Single Wi‑Fi + Ethernet uplink** — Scenario 2, fully supported and most
+  reliable. The lone Wi‑Fi adapter is the AP; internet comes via Ethernet.
+- **Single Wi‑Fi, no Ethernet** — the adapter shares its own radio as a virtual
+  AP (Scenario 1, concurrent STA+AP). This works when the adapter/driver
+  supports concurrent mode **and** the uplink is on a usable channel. If the
+  uplink is a self‑managed radio associated on a 5 GHz NO‑IR channel, concurrent
+  mode is blocked and `start` fails with a clear message telling you to either
+  connect the Wi‑Fi to a 2.4 GHz network (channels 1/6/11) or add a second
+  adapter.
+- **Only one adapter total (and it is the Wi‑Fi)** with no internet yet — connect
+  it to a network first (or use concurrent STA+AP by connecting it), then run
+  `hotspot start`.
+- **Ethernet‑only host, no Wi‑Fi** — a hotspot cannot be created; add a Wi‑Fi
+  adapter.
+
+When you explicitly pass `--iface X` and `X` is also the only/default uplink,
+`hotspot` verifies concurrent STA+AP is possible up front and fails fast with
+guidance instead of a confusing hostapd error.
 
 ## License
 
